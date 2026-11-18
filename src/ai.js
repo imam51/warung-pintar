@@ -21,8 +21,15 @@
  *   result.response.inferenceSource;         // 'ON_DEVICE' | 'IN_CLOUD'
  *
  * Model hybrid (skill firebase-ai-logic-advanced, routing per tugas):
- * - Ekstraksi nota (1 nota, ringan): PREFER_ON_DEVICE — cepat, offline,
- *   privasi; fallback cloud gemini-3.5-flash-lite (default SDK).
+ * - Ekstraksi nota (1 nota, ringan): PREFER_IN_CLOUD dengan
+ *   responseSchema di inCloudParams — skema JSON ditegakkan SDK di cloud.
+ *   (Sebelumnya PREFER_ON_DEVICE + generationConfig top-level: SDK
+ *   MENGABAIKAN generationConfig top-level dalam mode hybrid, sehingga
+ *   structured output tidak pernah ditegakkan dan ekstraksi flaky ~50%,
+ *   foto selalu 0 barang — verifier 19 Nov 00:43 WIB.) Bila hasil utama
+ *   kosong/gagal, salvage sekali via jalur hybrid (Nano bila ada,
+ *   fallback cloud tanpa skema) + parser toleran sebagai jaring pengaman.
+ *   Model cloud ekstraksi: gemini-3.5-flash-lite (default SDK).
  * - Analisis restock (berat, butuh penalaran): PREFER_IN_CLOUD dengan
  *   override fallback ke gemini-3.8-flash (inCloudParams) — tetap
  *   Spark-gratis, tanpa model 4.x (butuh Blaze) dan tanpa 2.x (shutdown).
@@ -123,10 +130,16 @@ function getDevicePreferredModel() {
 }
 
 let modelExtractCloud = null;
-/** Model cloud khusus ekstraksi (dipakai untuk retry) — JANGAN pakai model
- * analisis di sini: gemini-3.8-flash punya kuota terpisah yang cepat habis
- * (429), sedangkan retry ekstraksi harus memakai model ekstraksi
- * (gemini-3.5-flash-lite) yang sama dengan jalur utama. */
+/** Model cloud khusus ekstraksi (JALUR UTAMA) — PREFER_IN_CLOUD dengan
+ * generationConfig/responseSchema DI DALAM inCloudParams. Ini penting:
+ * generationConfig top-level DIABAIKAN SDK dalam mode hybrid (peringatan
+ * @firebase/ai di console), sehingga structured output tidak pernah
+ * ditegakkan dan jawaban model bebas bentuknya (bare array, snake_case)
+ * → ekstraksi flaky ~50% dan foto selalu 0 barang (verifier 19 Nov).
+ * Dengan skema di inCloudParams, SDK menegakkan JSON sesuai skema saat
+ * request jalan di cloud. Retry ekstraksi juga memakai model ini —
+ * JANGAN pakai model analisis (gemini-3.8-flash) yang kuotanya cepat
+ * habis (429). */
 function getExtractionCloudModel() {
   const ai = getAIClient();
   if (!ai) return null;
@@ -135,7 +148,11 @@ function getExtractionCloudModel() {
       mode: InferenceMode.PREFER_IN_CLOUD,
       inCloudParams: {
         model: getExtractionModelName() || EXTRACTION_FALLBACK,
-        generationConfig: { maxOutputTokens: 1024 },
+        generationConfig: {
+          maxOutputTokens: 1024,
+          responseMimeType: 'application/json',
+          responseSchema: extractionSchema(),
+        },
       },
     });
   }
@@ -248,13 +265,19 @@ function extractionSchema() {
 
 /**
  * Ekstrak daftar barang dari foto nota dan/atau catatan teks.
+ * Jalur utama: model cloud dengan responseSchema yang ditegakkan SDK
+ * (lihat getExtractionCloudModel). Bila panggilan utama gagal ATAU
+ * hasilnya 0 barang, salvage SEKALI lewat jalur hybrid
+ * (PREFER_ON_DEVICE — Nano bila ada, fallback cloud tanpa skema) dan
+ * parse toleran tetap dipakai sebagai jaring pengaman.
  * @param {{ imageFile?: File|null, text?: string }} input
  * @returns {Promise<{ items: Array, source: string, durationMs: number }>}
  * @throws Error bila Firebase/AI tidak tersedia atau gagal.
  */
 export async function extractItems({ imageFile = null, text = '' } = {}) {
-  const model = getDevicePreferredModel();
-  if (!model) {
+  const cloudModel = getExtractionCloudModel();
+  const deviceModel = getDevicePreferredModel();
+  if (!cloudModel && !deviceModel) {
     throw new Error(
       'AI belum tersambung (Firebase tidak terinisialisasi). Periksa koneksi internet, lalu coba lagi — atau isi barang secara manual.',
     );
@@ -274,52 +297,44 @@ export async function extractItems({ imageFile = null, text = '' } = {}) {
     parts.push(await fileToGenerativePart(imageFile));
   }
 
-  let result;
-  try {
-    // Coba structured output (JSON sesuai skema) dulu.
-    const structured = getGenerativeModel(getAIClient(), {
-      model: getExtractionModelName() || EXTRACTION_FALLBACK,
-      mode: InferenceMode.PREFER_ON_DEVICE,
-      onDeviceParams: { createOptions: DEVICE_CREATE_OPTIONS },
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: extractionSchema(),
-      },
-    });
-    result = await structured.generateContent(parts);
-  } catch (schemaErr) {
-    // Bila skema tidak didukung jalur on-device, ulangi tanpa skema dan
-    // parse JSON dari teks jawaban secara manual.
-    console.info('[Warung Pintar] Structured output gagal, coba parse teks:', schemaErr?.message);
-    result = await model.generateContent(parts);
-  }
-
-  const response = result.response;
-  let items = parseItemsJson(response.text());
-
-  // Validasi JSON hasil Nano (skill advanced §7): bila parse menghasilkan
-  // 0 barang, coba SEKALI lagi lewat jalur cloud (PREFER_IN_CLOUD) —
-  // model kecil kadang gagal format walau isinya benar.
-  if (items.length === 0) {
+  // 1. Jalur utama: cloud + structured output (skema ditegakkan SDK).
+  let result = null;
+  if (cloudModel) {
     try {
-      console.info('[Warung Pintar] Hasil ekstraksi kosong, retry sekali via cloud.');
-      const cloudModel = getExtractionCloudModel();
-      if (cloudModel) {
-        const retry = await cloudModel.generateContent(parts);
-        const retryItems = parseItemsJson(retry.response.text());
-        if (retryItems.length > 0) {
-          items = retryItems;
-          const src = retry.response.inferenceSource || 'IN_CLOUD';
-          console.info('[Warung Pintar] Retry cloud berhasil, inferenceSource:', src);
-          return { items, source: src, durationMs: Date.now() - startedAt };
-        }
-      }
-    } catch (retryErr) {
-      console.info('[Warung Pintar] Retry cloud gagal:', retryErr?.message);
+      result = await cloudModel.generateContent(parts);
+    } catch (err) {
+      console.info('[Warung Pintar] Ekstraksi cloud+skema gagal, coba salvage:', err?.message);
     }
   }
 
-  const source = response.inferenceSource || 'IN_CLOUD';
+  let items = result ? parseItemsJson(result.response.text()) : [];
+
+  // 2. Salvage sekali via jalur hybrid bila hasil utama kosong/gagal.
+  // Model kecil kadang gagal format walau isinya benar; parser toleran
+  // (snake_case/camelCase/Inggris + wrapper items/barang/data) yang
+  // menangani bentuk jawaban yang longgar.
+  if (items.length === 0 && deviceModel) {
+    try {
+      console.info('[Warung Pintar] Hasil ekstraksi kosong, salvage sekali via jalur hybrid.');
+      const salvage = await deviceModel.generateContent(parts);
+      const salvageItems = parseItemsJson(salvage.response.text());
+      if (salvageItems.length > 0) {
+        items = salvageItems;
+        const src = salvage.response.inferenceSource || 'IN_CLOUD';
+        console.info('[Warung Pintar] Salvage hybrid berhasil, inferenceSource:', src);
+        return { items, source: src, durationMs: Date.now() - startedAt };
+      }
+    } catch (salvageErr) {
+      console.info('[Warung Pintar] Salvage hybrid gagal:', salvageErr?.message);
+    }
+  }
+
+  if (!result) {
+    throw new Error(
+      'AI tidak merespons (jaringan atau kuota). Coba lagi sebentar lagi — atau isi barang secara manual.',
+    );
+  }
+  const source = result.response.inferenceSource || 'IN_CLOUD';
   console.info('[Warung Pintar] Ekstraksi selesai, inferenceSource:', source);
   return {
     items,
