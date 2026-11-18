@@ -70,11 +70,21 @@ if (isConfigured()) {
             resolve(uid);
           }
         };
+        // JANGAN resolve pada event null pertama: onAuthStateChanged selalu
+        // menembak sekali dengan state awal (null) sebelum signInAnonymously
+        // selesai — resolve di situ membuat aplikasi selalu jatuh ke mode
+        // lokal walau Auth anonim aktif. Tunggu user non-null; timeout 8 dtk
+        // tetap jadi fallback bila sign-in gagal.
         const unsub = onAuthStateChanged(auth, (user) => {
-          unsub();
-          finish(user ? user.uid : null);
+          if (user) {
+            unsub();
+            finish(user.uid);
+          }
         });
-        setTimeout(() => finish(auth.currentUser ? auth.currentUser.uid : null), 8000);
+        setTimeout(() => {
+          unsub();
+          finish(auth.currentUser ? auth.currentUser.uid : null);
+        }, 8000);
       });
       if (!auth.currentUser) {
         signInAnonymously(auth).catch((err) => {
