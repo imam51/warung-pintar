@@ -72,6 +72,7 @@ const state = {
   editingId: null,
   deleteConfirmId: null,
   photoPreview: null, // object URL
+  photoFile: null, // File nota yang dipilih — disimpan di state karena render() membuat ulang <input type=file> (file input tidak bisa diisi ulang secara programatik, jadi tanpa ini foto selalu hilang saat dipilih)
   aiBusy: false,
   aiProgress: null,
   deviceAvailability: null, // 'available'|'downloading'|'downloadable'|'unavailable'
@@ -556,6 +557,9 @@ appEl.addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     if (state.photoPreview) URL.revokeObjectURL(state.photoPreview);
     state.photoPreview = file ? URL.createObjectURL(file) : null;
+    // Simpan File-nya di state: render() di bawah membuat ulang DOM dan
+    // menghancurkan <input type=file> beserta file yang dipilih.
+    state.photoFile = file || null;
     render();
   }
 });
@@ -602,7 +606,10 @@ appEl.addEventListener('submit', async (e) => {
 
   if (kind === 'catat-ai') {
     const fileInput = form.querySelector('#catat-foto');
-    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+    // Input file hasil render ulang tidak lagi memegang file yang dipilih
+    // (lihat handler change di atas) — pakai File yang disimpan di state.
+    const file =
+      (fileInput && fileInput.files ? fileInput.files[0] : null) || state.photoFile;
     const text = String(data.get('catatan') || '').trim();
     if (!file && !text) {
       setStatus('error', 'Foto nota atau catatan masih kosong. Foto dulu notanya, atau ketik barangnya.');
@@ -664,6 +671,7 @@ appEl.addEventListener('submit', async (e) => {
     }
     state.extraction = null;
     state.photoPreview = null;
+    state.photoFile = null;
     state.draftNote = '';
     setStatus('success', saved > 0 ? `${saved} barang disimpan ke stok.` : 'Tidak ada barang yang disimpan.');
     await refreshData();

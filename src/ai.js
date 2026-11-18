@@ -122,6 +122,26 @@ function getDevicePreferredModel() {
   return modelDevice;
 }
 
+let modelExtractCloud = null;
+/** Model cloud khusus ekstraksi (dipakai untuk retry) — JANGAN pakai model
+ * analisis di sini: gemini-3.8-flash punya kuota terpisah yang cepat habis
+ * (429), sedangkan retry ekstraksi harus memakai model ekstraksi
+ * (gemini-3.5-flash-lite) yang sama dengan jalur utama. */
+function getExtractionCloudModel() {
+  const ai = getAIClient();
+  if (!ai) return null;
+  if (!modelExtractCloud) {
+    modelExtractCloud = getGenerativeModel(ai, {
+      mode: InferenceMode.PREFER_IN_CLOUD,
+      inCloudParams: {
+        model: getExtractionModelName() || EXTRACTION_FALLBACK,
+        generationConfig: { maxOutputTokens: 1024 },
+      },
+    });
+  }
+  return modelExtractCloud;
+}
+
 /** Model hybrid yang mengutamakan cloud (dipakai untuk analisis restock). */
 function getCloudPreferredModel() {
   const ai = getAIClient();
@@ -283,7 +303,7 @@ export async function extractItems({ imageFile = null, text = '' } = {}) {
   if (items.length === 0) {
     try {
       console.info('[Warung Pintar] Hasil ekstraksi kosong, retry sekali via cloud.');
-      const cloudModel = getCloudPreferredModel();
+      const cloudModel = getExtractionCloudModel();
       if (cloudModel) {
         const retry = await cloudModel.generateContent(parts);
         const retryItems = parseItemsJson(retry.response.text());
@@ -308,6 +328,19 @@ export async function extractItems({ imageFile = null, text = '' } = {}) {
   };
 }
 
+/** Ambil nilai dari beberapa kemungkinan nama kunci. Diperlukan karena
+ * responseSchema diabaikan SDK dalam mode hybrid (peringatan @firebase/ai:
+ * generationConfig tidak bisa di-config di top level) — model bebas memilih
+ * bentuk kunci (snake_case / camelCase / Inggris), dan parser yang kaku
+ * membuat harga jadi 0 atau barang hilang total. */
+function pickField(obj, ...keys) {
+  for (const k of keys) {
+    const v = obj ? obj[k] : undefined;
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return undefined;
+}
+
 /** Parse teks jawaban AI menjadi daftar barang (JSON utuh atau potongan {...}). */
 function parseItemsJson(raw) {
   let parsed = null;
@@ -323,16 +356,53 @@ function parseItemsJson(raw) {
       }
     }
   }
-  const list = parsed ? (Array.isArray(parsed) ? parsed : parsed.items || []) : [];
+  const list = parsed
+    ? Array.isArray(parsed)
+      ? parsed
+      : parsed.items || parsed.barang || parsed.data || []
+    : [];
   return list
-    .filter((i) => i && i.nama)
-    .map((i) => ({
-      nama: String(i.nama).trim(),
-      jumlah: Math.max(1, Math.round(Number(i.jumlah) || 1)),
-      hargaBeli: Math.max(0, Math.round(Number(i.hargaBeli) || 0)),
-      hargaJual: Math.max(0, Math.round(Number(i.hargaJual) || 0)),
-      estimasiHargaJual: true,
-    }));
+    .filter((i) => i && (i.nama || i.name || i.barang))
+    .map((i) => {
+      const hargaBeli = Math.max(
+        0,
+        Math.round(
+          Number(
+            pickField(
+              i,
+              'hargaBeli',
+              'harga_beli',
+              'hargaBeliSatuan',
+              'buyPrice',
+              'purchasePrice',
+              'harga',
+            ),
+          ) || 0,
+        ),
+      );
+      let hargaJual = Math.max(
+        0,
+        Math.round(
+          Number(pickField(i, 'hargaJual', 'harga_jual', 'sellPrice', 'salePrice', 'price')) ||
+            0,
+        ),
+      );
+      // Bila harga jual tidak tertulis, hitung margin 20% dibulatkan ke 100
+      // terdekat (sesuai instruksi di prompt sistem).
+      if (!hargaJual && hargaBeli > 0) {
+        hargaJual = Math.round((hargaBeli * 1.2) / 100) * 100;
+      }
+      return {
+        nama: String(pickField(i, 'nama', 'name', 'barang', 'item') || '').trim(),
+        jumlah: Math.max(
+          1,
+          Math.round(Number(pickField(i, 'jumlah', 'qty', 'quantity', 'count')) || 1),
+        ),
+        hargaBeli,
+        hargaJual,
+        estimasiHargaJual: true,
+      };
+    });
 }
 
 /**
