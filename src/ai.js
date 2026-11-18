@@ -115,15 +115,17 @@ export async function checkDeviceAvailability(onProgress) {
   }
 }
 
-/** Model hybrid yang mengutamakan on-device (dipakai untuk ekstraksi nota). */
+/** Model hybrid yang mengutamakan on-device (dipakai untuk salvage ekstraksi). */
 function getDevicePreferredModel() {
   const ai = getAIClient();
   if (!ai) return null;
   if (!modelDevice) {
+    // Model cloud fallback HARUS di inCloudParams — "model" top-level
+    // diabaikan SDK dalam mode hybrid (peringatan @firebase/ai).
     modelDevice = getGenerativeModel(ai, {
-      model: getExtractionModelName() || EXTRACTION_FALLBACK,
       mode: InferenceMode.PREFER_ON_DEVICE,
       onDeviceParams: { createOptions: DEVICE_CREATE_OPTIONS },
+      inCloudParams: { model: getExtractionModelName() || EXTRACTION_FALLBACK },
     });
   }
   return modelDevice;
