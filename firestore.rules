@@ -1,0 +1,255 @@
+rules_version = '2';
+
+// ===============================================================
+// Warung Pintar — Cloud Firestore Security Rules
+// Proyek: warung-pintar-bec7e (#BuildHybridAI 2026)
+// ===============================================================
+//
+// PROTOTYPE — perlu direview sebelum dipakai luas (lihat catatan di
+// bawah file). Rules ini menggantikan test mode
+// (allow read, write: if true) yang kedaluwarsa 18 Des 2026.
+//
+// Prinsip: default deny, least privilege, ownership per-uid,
+// validasi skema ketat di create DAN update, field immutable
+// dilindungi, tidak ada PII di model data ini.
+//
+// PRASYARAT SEBELUM DEPLOY (di luar file ini):
+//   1. Aktifkan Firebase Auth > Sign-in method > Anonymous di
+//      Firebase console (belum tentu aktif — JANGAN anggap sudah).
+//   2. Aplikasi harus signInAnonymously() saat start dan menulis
+//      field `uid` (= request.auth.uid) di setiap dokumen items /
+//      transactions, serta query HANYA dengan
+//      where('uid', '==', uid) — store.js saat ini (18 Nov 2026)
+//      BELUM melakukan ketiganya; tanpa itu semua akses Firestore
+//      akan ditolak rules ini (aplikasi jatuh ke mode offline
+//      localStorage, sesuai fallback di store.js).
+//   3. Deploy: firebase deploy --only firestore:rules (butuh login
+//      Firebase CLI; tidak dilakukan dari lingkungan ini).
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Auth: Firebase Auth ANONYMOUS. Satu perangkat = satu uid anonim.
+// Semua data bersifat per-pemilik warung: user hanya boleh
+// baca/tulis dokumen yang field `uid`-nya == request.auth.uid.
+//
+// Collection: items
+// Document ID: acak (dibuat klien, mis. Date.now + random)
+// Fields:
+//   - uid: string (required, immutable, == request.auth.uid)
+//   - nama: string, 1-100 karakter (required)
+//   - stok: int, 0 s.d. 1.000.000 (required)
+//   - hargaBeli: int, >= 0 (required)
+//   - hargaJual: int, >= 0 (required)
+//   - ambangMenipis: int, 0 s.d. 1000 (required)
+//   - updatedAt: int, milidetik epoch, 0 s.d. 4102444800000
+//     (= 2100-01-01T00:00:00Z) (required)
+// Operasi aplikasi: create, get, list, update (setDoc overwrite),
+//   delete.
+//
+// Collection: transactions (buku kas — IMMUTABLE, tidak boleh diubah)
+// Document ID: acak (dibuat klien)
+// Fields:
+//   - uid: string (required, immutable, == request.auth.uid)
+//   - jenis: string enum 'jual' | 'beli' (required)
+//   - itemId: string <= 100 karakter ATAU null (required, boleh null
+//     bila transaksi tidak terikat satu item)
+//   - nama: string, 1-100 karakter (required)
+//   - jumlah: int, 1 s.d. 1.000.000 (required)
+//   - hargaSatuan: int, >= 0 (required)
+//   - hargaBeli: int, >= 0 (required)
+//   - total: int, >= 0, HARUS == jumlah * hargaSatuan (required)
+//   - tanggal: string format YYYY-MM-DD (required)
+//   - createdAt: int, milidetik epoch, 0 s.d. 4102444800000 (required)
+// Operasi aplikasi: create + get + list SAJA. Update dan delete
+//   TIDAK PERNAH dipakai aplikasi, jadi TIDAK diizinkan.
+//
+// Query aplikasi: hanya where('uid', '==', <uid user>), tanpa
+//   orderBy (sorting di sisi klien). Rules list di bawah
+//   mensyaratkan resource.data.uid == request.auth.uid, sehingga
+//   query TANPA filter uid otomatis ditolak oleh Firestore.
+//   (orderBy, bila tetap dipakai, tidak dibatasi oleh rules.)
+//
+// PII: TIDAK ADA di model ini — hanya nama barang, stok, harga,
+//   dan tanggal transaksi. Tidak ada email, telepon, alamat, atau
+//   identitas lain.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===========================================================
+    // Helper Functions
+    // ===========================================================
+
+    // User sudah login (anonim atau bukan)? Semua akses wajib auth.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Dokumen yang sudah ada ini milik user yang meminta?
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    // Dokumen baru yang ditulis mengklaim uid == uid peminta?
+    // (Mencegah ownership hijacking saat create.)
+    function uidMatchesRequester() {
+      return isAuthenticated() &&
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Field uid tidak berubah saat update.
+    function uidUnchanged() {
+      return request.resource.data.uid == resource.data.uid;
+    }
+
+    // Milidetik epoch yang valid: int, >= 0, batas atas tahun 2100.
+    // 4102444800000 = 2100-01-01T00:00:00Z dalam milidetik.
+    function isValidEpochMs(value) {
+      return value is int && value >= 0 && value <= 4102444800000;
+    }
+
+    // ===========================================================
+    // Domain Validators (WAJIB dipakai di create DAN update)
+    // ===========================================================
+
+    function isValidItem(data) {
+      return data.keys().hasOnly([
+        'uid', 'nama', 'stok', 'hargaBeli', 'hargaJual',
+        'ambangMenipis', 'updatedAt'
+      ])
+      && data.uid is string && data.uid.size() > 0
+      && data.nama is string
+      && data.nama.size() >= 1 && data.nama.size() <= 100
+      && data.stok is int && data.stok >= 0 && data.stok <= 1000000
+      && data.hargaBeli is int && data.hargaBeli >= 0
+      && data.hargaJual is int && data.hargaJual >= 0
+      && data.ambangMenipis is int
+      && data.ambangMenipis >= 0 && data.ambangMenipis <= 1000
+      && isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasOnly([
+        'uid', 'jenis', 'itemId', 'nama', 'jumlah', 'hargaSatuan',
+        'hargaBeli', 'total', 'tanggal', 'createdAt'
+      ])
+      && data.uid is string && data.uid.size() > 0
+      && data.jenis in ['jual', 'beli']
+      && (data.itemId == null ||
+          (data.itemId is string && data.itemId.size() <= 100))
+      && data.nama is string
+      && data.nama.size() >= 1 && data.nama.size() <= 100
+      && data.jumlah is int && data.jumlah >= 1 && data.jumlah <= 1000000
+      && data.hargaSatuan is int && data.hargaSatuan >= 0
+      && data.hargaBeli is int && data.hargaBeli >= 0
+      && data.total is int && data.total >= 0
+      && data.total == data.jumlah * data.hargaSatuan
+      && data.tanggal is string
+      && data.tanggal.matches('^\\d{4}-\\d{2}-\\d{2}$')
+      && isValidEpochMs(data.createdAt);
+    }
+
+    // ===========================================================
+    // Collection: items
+    // ===========================================================
+
+    match /items/{itemId} {
+      // Baca (get + list) hanya dokumen sendiri. Query list HARUS
+      // memakai where('uid', '==', request.auth.uid); query tanpa
+      // filter itu ditolak Firestore karena rules tidak bisa
+      // membuktikan semua dokumen hasil cocok.
+      allow get, list: if isAuthenticated()
+        && resource.data.uid == request.auth.uid;
+
+      // Create: uid harus milik peminta + seluruh skema valid.
+      allow create: if uidMatchesRequester()
+        && isValidItem(request.resource.data);
+
+      // Update (termasuk setDoc overwrite dari saveItem): hanya
+      // pemilik, uid tidak boleh berubah, dan dokumen HASIL update
+      // harus tetap valid penuh (validator yang sama dengan create).
+      allow update: if isDocOwner()
+        && uidUnchanged()
+        && isValidItem(request.resource.data);
+
+      // Delete: hanya pemilik.
+      allow delete: if isDocOwner();
+    }
+
+    // ===========================================================
+    // Collection: transactions (buku kas — immutable)
+    // ===========================================================
+
+    match /transactions/{txId} {
+      // Baca hanya transaksi sendiri (syarat list sama seperti items).
+      allow get, list: if isAuthenticated()
+        && resource.data.uid == request.auth.uid;
+
+      // Create: uid harus milik peminta + seluruh skema valid,
+      // termasuk total == jumlah * hargaSatuan.
+      allow create: if uidMatchesRequester()
+        && isValidTransaction(request.resource.data);
+
+      // SENGAJA TIDAK ADA allow update / allow delete.
+      // Buku kas tidak boleh diubah atau dihapus — aplikasi tidak
+      // pernah memanggil update/delete di koleksi ini. Default deny
+      // berlaku untuk keduanya.
+    }
+
+    // ===========================================================
+    // Default deny eksplisit: koleksi/path lain apa pun ditolak.
+    // ===========================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
+// ===============================================================
+// CATATAN REVIEW (baca sebelum deploy / pakai luas)
+// ===============================================================
+//
+// 1. Timestamp dikontrol klien: `updatedAt` / `createdAt` ditulis
+//    aplikasi sebagai Date.now() (milidetik epoch), BUKAN server
+//    timestamp. Rules hanya membatasi rentang [0, tahun 2100].
+//    Seorang user BISA menulis createdAt masa lalu/masa depan —
+//    dampaknya terbatas pada URUTAN data miliknya sendiri (sorting
+//    transaksi di sisi klien), tidak bisa membaca/mengubah data
+//    user lain. Ini risiko residual yang diterima demi toleransi
+//    jam perangkat warung yang miring / koneksi lambat; bila mau
+//    lebih ketat, ganti ke FieldValue.serverTimestamp() + cek
+//    kedekatan dengan request.time, lalu uji ulang.
+// 2. `hargaBeli` / `hargaJual` / `hargaSatuan` hanya dibatasi
+//    >= 0 tanpa batas atas (sesuai brief). Nilai absurd hanya
+//    merusak data milik penulisnya sendiri; `total` tetap
+//    dipaksa konsisten (jumlah * hargaSatuan), dan bila hasil
+//    kali melampaui int64 maka evaluasi rules error -> ditolak
+//    (fail closed).
+// 3. Validasi `tanggal` hanya FORMAT (regex YYYY-MM-DD), bukan
+//    tanggal logis — '2026-02-31' lolos regex. Sama seperti
+//    peringatan skill: pakai tipe `timestamp` bila butuh tanggal
+//    yang terbukti logis. Di sini tanggal dipakai aplikasi hanya
+//    untuk filter/grup per hari milik sendiri.
+// 4. Rules ini BELUM divalidasi dengan emulator/CLI di lingkungan
+//    ini (tidak ada Firebase CLI + login). Sebelum deploy, jalankan
+//    `firebase deploy --only firestore:rules --dry-run` setelah
+//    login, lalu uji dengan Rules Playground / emulator.
+// 5. Bila store.js berubah (field baru, operasi baru), rules ini
+//    HARUS diperbarui bersamaan — hasOnly() akan menolak field
+//    baru sampai didaftarkan di sini.
+//
+// I've set up prototype Security Rules to keep the data in
+// Firestore safe. They are designed to be secure because every
+// document is strictly owned by one anonymous uid, all reads and
+// writes require authentication plus an ownership match, creates
+// and updates share the same strict schema validator (types,
+// lengths, ranges, enum, total == jumlah * hargaSatuan, no extra
+// fields), the uid and the ledger are immutable, and everything
+// else is denied by default. However, you should review and verify
+// them before broadly sharing your app. If you'd like, I can help
+// you harden these rules.
+//

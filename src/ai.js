@@ -1,0 +1,373 @@
+/**
+ * ai.js — Lapisan AI Warung Pintar (Firebase AI Logic, hybrid inference).
+ *
+ * Sumber API: skill firebase-ai-logic-basics v1.0.1 (repo resmi Google
+ * firebase/agent-skills) — SKILL.md + references/usage_patterns_web.md —
+ * dan dokumentasi resmi Firebase AI Logic untuk Web. JANGAN menebak API:
+ *
+ *   import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode }
+ *     from "firebase/ai";
+ *   const ai = getAI(app, {
+ *     backend: new GoogleAIBackend(),
+ *     useLimitedUseAppCheckTokens: true,   // wajib — replay protection
+ *   });
+ *   const model = getGenerativeModel(ai, {
+ *     model: "<latest_supported_model>",
+ *     mode: InferenceMode.PREFER_ON_DEVICE,
+ *   });
+ *   await model.initializeDeviceModel(cb);   // setelah interaksi user
+ *   const result = await model.generateContent([prompt, imagePart]);
+ *   result.response.text();                  // teks jawaban
+ *   result.response.inferenceSource;         // 'ON_DEVICE' | 'IN_CLOUD'
+ *
+ * Model hybrid (skill firebase-ai-logic-advanced, routing per tugas):
+ * - Ekstraksi nota (1 nota, ringan): PREFER_ON_DEVICE — cepat, offline,
+ *   privasi; fallback cloud gemini-3.5-flash-lite (default SDK).
+ * - Analisis restock (berat, butuh penalaran): PREFER_IN_CLOUD dengan
+ *   override fallback ke gemini-3.8-flash (inCloudParams) — tetap
+ *   Spark-gratis, tanpa model 4.x (butuh Blaze) dan tanpa 2.x (shutdown).
+ * - On-device hanya mendukung single-turn text generation (bukan chat),
+ *   teks atau teks+gambar (JPEG/PNG), dan structured output (JSON/enum).
+ *   Fitur yang BELUM didukung hybrid (dibaca dari
+ *   hybrid_inference_web.md): Live API, server prompt templates,
+ *   count tokens, image generation on-device, input gambar selain
+ *   JPEG/PNG on-device — TIDAK ADA yang dipakai aplikasi ini.
+ *
+ * Ketersediaan Nano dicek eksplisit via LanguageModel.availability()
+ * (lihat checkDeviceAvailability) dan pre-download dimulai dengan
+ * progres UI; initializeDeviceModel() tetap dipanggil setelah klik
+ * tombol (syarat user activation Chrome Prompt API).
+ *
+ * TIDAK ADA mock di file ini. Bila Firebase belum tersambung atau AI
+ * gagal, fungsi melempar Error dengan pesan yang bisa ditampilkan ke
+ * user — UI lalu menawarkan input manual, bukan hasil palsu.
+ */
+import { getGenerativeModel, InferenceMode, Schema } from 'firebase/ai';
+import { getAIClient } from './firebase.js';
+import { getExtractionModelName, getAnalysisModelName } from './remote-config.js';
+
+/** Model cloud untuk fallback hybrid ekstraksi (default SDK, Spark-gratis). */
+const EXTRACTION_FALLBACK = 'gemini-3.5-flash-lite';
+/** Model cloud untuk analisis berat (override via inCloudParams). */
+const ANALYSIS_FALLBACK = 'gemini-3.8-flash';
+
+let modelDevice = null;
+let modelCloud = null;
+let deviceInitTried = false;
+
+/** Opsi on-device (Prompt API Chrome): input/output teks Bahasa Indonesia. */
+const DEVICE_CREATE_OPTIONS = {
+  expectedInputs: [{ type: 'text', languages: ['id'] }],
+  expectedOutputs: [{ type: 'text', languages: ['id'] }],
+  initialPrompts: [
+    {
+      role: 'system',
+      content: [
+        {
+          type: 'text',
+          value: 'Kamu asisten pemilik warung kelontong di Indonesia. Jawab singkat, langsung ke intinya, Bahasa Indonesia.',
+        },
+      ],
+    },
+  ],
+};
+
+/**
+ * Cek ketersediaan Gemini Nano SEBELUM request pertama (skill advanced §1).
+ * @returns {'available'|'downloading'|'downloadable'|'unavailable'}
+ * Bila 'downloadable', download dimulai di background dan progres
+ * dilaporkan lewat onProgress (0..1). Gagal/unsupported -> 'unavailable'.
+ */
+export async function checkDeviceAvailability(onProgress) {
+  if (typeof window === 'undefined' || !('LanguageModel' in window)) {
+    return 'unavailable';
+  }
+  try {
+    const status = await window.LanguageModel.availability();
+    if (status === 'downloadable') {
+      try {
+        await window.LanguageModel.create({
+          monitor(m) {
+            m.addEventListener('downloadprogress', (e) => {
+              if (typeof onProgress === 'function' && e.loaded != null) {
+                onProgress(e.loaded);
+              }
+            });
+          },
+        });
+        return await window.LanguageModel.availability();
+      } catch {
+        // create() bisa butuh user activation — biarkan warmUpDeviceModel
+        // di klik tombol yang mengurusnya; untuk sekarang laporkan status awal.
+        return status;
+      }
+    }
+    return status;
+  } catch {
+    return 'unavailable';
+  }
+}
+
+/** Model hybrid yang mengutamakan on-device (dipakai untuk ekstraksi nota). */
+function getDevicePreferredModel() {
+  const ai = getAIClient();
+  if (!ai) return null;
+  if (!modelDevice) {
+    modelDevice = getGenerativeModel(ai, {
+      model: getExtractionModelName() || EXTRACTION_FALLBACK,
+      mode: InferenceMode.PREFER_ON_DEVICE,
+      onDeviceParams: { createOptions: DEVICE_CREATE_OPTIONS },
+    });
+  }
+  return modelDevice;
+}
+
+/** Model hybrid yang mengutamakan cloud (dipakai untuk analisis restock). */
+function getCloudPreferredModel() {
+  const ai = getAIClient();
+  if (!ai) return null;
+  if (!modelCloud) {
+    modelCloud = getGenerativeModel(ai, {
+      mode: InferenceMode.PREFER_IN_CLOUD,
+      inCloudParams: {
+        model: getAnalysisModelName() || ANALYSIS_FALLBACK,
+        generationConfig: { maxOutputTokens: 1024 },
+      },
+    });
+  }
+  return modelCloud;
+}
+
+/**
+ * initializeDeviceModel() WAJIB dipanggil setelah interaksi user
+ * (mis. klik tombol) dan sebelum generateContent pertama — ini syarat
+ * Chrome Prompt API. Dipanggil sekali; kegagalan diabaikan karena
+ * mode PREFER_ON_DEVICE akan fallback ke cloud.
+ */
+export async function warmUpDeviceModel(onProgress) {
+  const model = getDevicePreferredModel();
+  if (!model || deviceInitTried) return;
+  deviceInitTried = true;
+  try {
+    await model.initializeDeviceModel((v) => {
+      if (typeof onProgress === 'function') onProgress(v);
+    });
+  } catch (err) {
+    // On-device tidak tersedia (mis. bukan Chrome Desktop 139+):
+    // biarkan fallback cloud yang bekerja.
+    console.info('[Warung Pintar] Model on-device belum siap, pakai cloud bila perlu:', err?.message);
+  }
+}
+
+/** Label berbahasa Indonesia untuk sumber inferensi. */
+export function labelForSource(source) {
+  if (source === 'ON_DEVICE') return 'On-device (Gemini Nano)';
+  if (source === 'IN_CLOUD') return 'Cloud (Gemini)';
+  return 'Cloud (Gemini)';
+}
+
+/** Status engine AI untuk badge di UI. */
+export function getEngineStatus() {
+  const ai = getAIClient();
+  if (!ai) {
+    return { ready: false, label: 'AI belum tersambung', detail: 'Firebase tidak terinisialisasi.' };
+  }
+  const onDeviceHint =
+    typeof window !== 'undefined' && 'LanguageModel' in window
+      ? 'Perangkat ini mendukung Prompt API Chrome.'
+      : 'Perangkat ini belum tentu mendukung model on-device (perlu Chrome Desktop 139+).';
+  return {
+    ready: true,
+    label: 'Firebase AI Logic aktif',
+    detail: `Hybrid: Gemini Nano bila tersedia, fallback cloud. ${onDeviceHint}`,
+  };
+}
+
+/** Ubah File gambar menjadi Part inlineData (format resmi dari docs). */
+async function fileToGenerativePart(file) {
+  const base64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+    reader.readAsDataURL(file);
+  });
+  return {
+    type: 'inlineData',
+    inlineData: { data: base64, mimeType: file.type || 'image/jpeg' },
+  };
+}
+
+const EXTRACT_SYSTEM = `Kamu asisten untuk pemilik warung kelontong di Indonesia.
+Dari foto nota belanja ATAU catatan teks, ekstrak daftar barang belanjaan.
+Untuk tiap barang kembalikan: nama barang (Bahasa Indonesia, singkat),
+jumlah (angka), harga beli per satuan dalam Rupiah (angka, tanpa titik/koma),
+dan harga jual per satuan (harga beli + margin 20%, dibulatkan ke 100 terdekat)
+bila harga jual tidak tertulis.
+Abaikan ongkir, pajak, dan total nota. Bila harga tidak terbaca, isi 0.
+Jawab HANYA dengan JSON sesuai skema yang diminta, tanpa teks lain.`;
+
+/** Skema JSON terstruktur untuk hasil ekstraksi (Schema API firebase/ai). */
+function extractionSchema() {
+  return Schema.object({
+    properties: {
+      items: Schema.array({
+        items: Schema.object({
+          properties: {
+            nama: Schema.string({ description: 'Nama barang, singkat' }),
+            jumlah: Schema.number({ description: 'Jumlah barang' }),
+            hargaBeli: Schema.number({ description: 'Harga beli per satuan (Rp)' }),
+            hargaJual: Schema.number({ description: 'Harga jual per satuan (Rp)' }),
+          },
+          required: ['nama', 'jumlah', 'hargaBeli', 'hargaJual'],
+        }),
+      }),
+    },
+    required: ['items'],
+  });
+}
+
+/**
+ * Ekstrak daftar barang dari foto nota dan/atau catatan teks.
+ * @param {{ imageFile?: File|null, text?: string }} input
+ * @returns {Promise<{ items: Array, source: string, durationMs: number }>}
+ * @throws Error bila Firebase/AI tidak tersedia atau gagal.
+ */
+export async function extractItems({ imageFile = null, text = '' } = {}) {
+  const model = getDevicePreferredModel();
+  if (!model) {
+    throw new Error(
+      'AI belum tersambung (Firebase tidak terinisialisasi). Periksa koneksi internet, lalu coba lagi — atau isi barang secara manual.',
+    );
+  }
+  if (!imageFile && !String(text || '').trim()) {
+    throw new Error('Foto nota atau catatan teks masih kosong.');
+  }
+
+  const startedAt = Date.now();
+  const parts = [];
+  if (String(text || '').trim()) {
+    parts.push(`${EXTRACT_SYSTEM}\n\nCatatan:\n${String(text).trim()}`);
+  } else {
+    parts.push(EXTRACT_SYSTEM);
+  }
+  if (imageFile) {
+    parts.push(await fileToGenerativePart(imageFile));
+  }
+
+  let result;
+  try {
+    // Coba structured output (JSON sesuai skema) dulu.
+    const structured = getGenerativeModel(getAIClient(), {
+      model: getExtractionModelName() || EXTRACTION_FALLBACK,
+      mode: InferenceMode.PREFER_ON_DEVICE,
+      onDeviceParams: { createOptions: DEVICE_CREATE_OPTIONS },
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: extractionSchema(),
+      },
+    });
+    result = await structured.generateContent(parts);
+  } catch (schemaErr) {
+    // Bila skema tidak didukung jalur on-device, ulangi tanpa skema dan
+    // parse JSON dari teks jawaban secara manual.
+    console.info('[Warung Pintar] Structured output gagal, coba parse teks:', schemaErr?.message);
+    result = await model.generateContent(parts);
+  }
+
+  const response = result.response;
+  let items = parseItemsJson(response.text());
+
+  // Validasi JSON hasil Nano (skill advanced §7): bila parse menghasilkan
+  // 0 barang, coba SEKALI lagi lewat jalur cloud (PREFER_IN_CLOUD) —
+  // model kecil kadang gagal format walau isinya benar.
+  if (items.length === 0) {
+    try {
+      console.info('[Warung Pintar] Hasil ekstraksi kosong, retry sekali via cloud.');
+      const cloudModel = getCloudPreferredModel();
+      if (cloudModel) {
+        const retry = await cloudModel.generateContent(parts);
+        const retryItems = parseItemsJson(retry.response.text());
+        if (retryItems.length > 0) {
+          items = retryItems;
+          const src = retry.response.inferenceSource || 'IN_CLOUD';
+          console.info('[Warung Pintar] Retry cloud berhasil, inferenceSource:', src);
+          return { items, source: src, durationMs: Date.now() - startedAt };
+        }
+      }
+    } catch (retryErr) {
+      console.info('[Warung Pintar] Retry cloud gagal:', retryErr?.message);
+    }
+  }
+
+  const source = response.inferenceSource || 'IN_CLOUD';
+  console.info('[Warung Pintar] Ekstraksi selesai, inferenceSource:', source);
+  return {
+    items,
+    source,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+/** Parse teks jawaban AI menjadi daftar barang (JSON utuh atau potongan {...}). */
+function parseItemsJson(raw) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const match = String(raw || '').match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        parsed = JSON.parse(match[0]);
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+  const list = parsed ? (Array.isArray(parsed) ? parsed : parsed.items || []) : [];
+  return list
+    .filter((i) => i && i.nama)
+    .map((i) => ({
+      nama: String(i.nama).trim(),
+      jumlah: Math.max(1, Math.round(Number(i.jumlah) || 1)),
+      hargaBeli: Math.max(0, Math.round(Number(i.hargaBeli) || 0)),
+      hargaJual: Math.max(0, Math.round(Number(i.hargaJual) || 0)),
+      estimasiHargaJual: true,
+    }));
+}
+
+/**
+ * Analisis saran restock dari daftar stok.
+ * Per skill firebase-ai-logic-advanced §8, analisis stok adalah tugas
+ * berat -> selalu PREFER_IN_CLOUD (fallback on-device otomatis bila
+ * cloud tidak tersedia). Bukan lagi on-device untuk daftar pendek.
+ */
+export async function analyzeRestock(lowItems, allItems) {
+  const model = getCloudPreferredModel();
+  if (!model) {
+    throw new Error('AI belum tersambung (Firebase tidak terinisialisasi).');
+  }
+  const daftar = lowItems
+    .map(
+      (i) =>
+        `- ${i.nama}: stok ${i.stok}, harga beli Rp${i.hargaBeli}, harga jual Rp${i.hargaJual}`,
+    )
+    .join('\n');
+  const totalBarang = allItems.length;
+  const prompt = `Kamu asisten pemilik warung. Total ${totalBarang} jenis barang di warung.
+Barang yang stoknya menipis (<= ambang):
+${daftar}
+Beri saran restock singkat dalam Bahasa Indonesia: barang mana yang diprioritaskan,
+berapa jumlah yang disarankan, dan perkiraan untungnya (harga jual - harga beli).
+Maksimal 6 baris. Tulis seperti catatan singkat ke pemilik warung: langsung sebut
+barangnya, tanpa pembuka seperti "Berikut adalah" atau "Kesimpulan", tanpa
+rangkuman penutup, tanpa kata-kata bombastis.`;
+  const startedAt = Date.now();
+  const result = await model.generateContent(prompt);
+  const source = result.response.inferenceSource || 'IN_CLOUD';
+  console.info('[Warung Pintar] Analisis restock selesai, inferenceSource:', source);
+  return {
+    text: result.response.text().trim(),
+    source,
+    durationMs: Date.now() - startedAt,
+  };
+}

@@ -1,0 +1,19 @@
+{
+  "parameters": {
+    "analysis_model": {
+      "defaultValue": {
+        "value": "gemini-3.8-flash"
+      },
+      "description": "Model cloud untuk analisis restock (PREFER_IN_CLOUD). Spark-gratis; jangan isi model 4.x (butuh Blaze) atau 2.x (shutdown)."
+    },
+    "cloud_model": {
+      "defaultValue": {
+        "value": "gemini-3.5-flash-lite"
+      },
+      "description": "Model cloud fallback untuk ekstraksi nota (hybrid PREFER_ON_DEVICE). Spark-gratis; jangan isi model 4.x (butuh Blaze) atau 2.x (shutdown)."
+    }
+  },
+  "version": {
+    "description": "Template awal Warung Pintar — nama model AI"
+  }
+}
