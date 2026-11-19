@@ -14,7 +14,7 @@ Aplikasi memakai **Firebase AI Logic** dengan mode hybrid:
 | Tugas | Mode | Model cloud | Keterangan |
 |---|---|---|---|
 | Ekstraksi nota (foto/teks) | `PREFER_ON_DEVICE` | gemini-3.5-flash-lite (default) | Gemini Nano di perangkat bila tersedia; otomatis fallback ke cloud bila tidak |
-| Analisis restock | `PREFER_IN_CLOUD` | gemini-3.8-flash (override `inCloudParams`) | Analisis berat butuh model lebih kuat; fallback on-device bila cloud tak tersedia |
+| Analisis restock | `PREFER_IN_CLOUD` | gemini-3.5-flash-lite (override `inCloudParams`) | Switch dari gemini-3.8-flash 19 Nov 2026 (kuota flash 20 req/hari habis → 429); fallback on-device bila cloud tak tersedia |
 
 Nama model bisa diubah tanpa deploy lewat **Remote Config**
 (parameter `cloud_model` / `analysis_model`, lihat
@@ -30,8 +30,7 @@ Setiap jawaban AI menampilkan **dari mana ia diproses** — label
 bila AI gagal, aplikasi menampilkan pesan error yang jelas dan
 menawarkan input manual, bukan hasil palsu.
 
-Model cloud: **gemini-3.5-flash-lite** (ekstraksi) dan
-**gemini-3.8-flash** (analisis restock) — nama model saat ini menurut
+Model cloud: **gemini-3.5-flash-lite** (ekstraksi dan analisis restock) — nama model saat ini menurut
 [halaman model Firebase AI Logic](https://firebase.google.com/docs/ai-logic/models.md.txt),
 diakses 18 Nov 2026; "featured", billing tidak diperlukan (paket Spark).
 Model Gemini 2.x sudah tidak dipakai (shutdown) dan model 4.x tidak

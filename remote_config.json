@@ -2,9 +2,9 @@
   "parameters": {
     "analysis_model": {
       "defaultValue": {
-        "value": "gemini-3.8-flash"
+        "value": "gemini-3.5-flash-lite"
       },
-      "description": "Model cloud untuk analisis restock (PREFER_IN_CLOUD). Spark-gratis; jangan isi model 4.x (butuh Blaze) atau 2.x (shutdown)."
+      "description": "Model cloud untuk analisis restock (PREFER_IN_CLOUD). Spark-gratis; jangan isi model 4.x (butuh Blaze) atau 2.x (shutdown). Switch dari gemini-3.8-flash 19 Nov 2026 (kuota flash 20 req/hari habis → 429). Template ini BELUM di-deploy ke Firebase console — deploy butuh review user + login Firebase CLI."
     },
     "cloud_model": {
       "defaultValue": {

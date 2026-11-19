@@ -12,7 +12,8 @@
  * - cloud_model: model cloud fallback ekstraksi nota (default
  *   gemini-3.5-flash-lite).
  * - analysis_model: model cloud analisis restock (default
- *   gemini-3.8-flash).
+ *   gemini-3.5-flash-lite — switch dari gemini-3.8-flash 19 Nov ~12:05 WIB
+ *   karena kuota flash 20 req/hari habis → 429).
  *
  * Template Remote Config TIDAK ikut ter-deploy dari sini — deploy
  * template butuh review user dulu (aturan skill) + login Firebase CLI.
@@ -22,7 +23,7 @@ import { getFirebaseApp } from './firebase.js';
 
 const DEFAULTS = {
   cloud_model: 'gemini-3.5-flash-lite',
-  analysis_model: 'gemini-3.8-flash',
+  analysis_model: 'gemini-3.5-flash-lite',
 };
 
 const FETCH_TIMEOUT_MS = 6000;

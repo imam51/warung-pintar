@@ -31,8 +31,11 @@
  *   fallback cloud tanpa skema) + parser toleran sebagai jaring pengaman.
  *   Model cloud ekstraksi: gemini-3.5-flash-lite (default SDK).
  * - Analisis restock (berat, butuh penalaran): PREFER_IN_CLOUD dengan
- *   override fallback ke gemini-3.8-flash (inCloudParams) — tetap
+ *   override fallback ke gemini-3.5-flash-lite (inCloudParams) — tetap
  *   Spark-gratis, tanpa model 4.x (butuh Blaze) dan tanpa 2.x (shutdown).
+ *   (Sebelumnya gemini-3.8-flash; kuota 20 req/hari habis → 429 terus
+ *   sejak 19 Nov 00:59 WIB. flash-lite aman: 9 panggilan tanpa 429.
+ *   Switch 19 Nov ~12:05 WIB, perintah user "Coba dulu memenuhi syarat gk".)
  * - On-device hanya mendukung single-turn text generation (bukan chat),
  *   teks atau teks+gambar (JPEG/PNG), dan structured output (JSON/enum).
  *   Fitur yang BELUM didukung hybrid (dibaca dari
@@ -56,7 +59,7 @@ import { getExtractionModelName, getAnalysisModelName } from './remote-config.js
 /** Model cloud untuk fallback hybrid ekstraksi (default SDK, Spark-gratis). */
 const EXTRACTION_FALLBACK = 'gemini-3.5-flash-lite';
 /** Model cloud untuk analisis berat (override via inCloudParams). */
-const ANALYSIS_FALLBACK = 'gemini-3.8-flash';
+const ANALYSIS_FALLBACK = 'gemini-3.5-flash-lite';
 
 let modelDevice = null;
 let modelCloud = null;
@@ -140,8 +143,8 @@ let modelExtractCloud = null;
  * → ekstraksi flaky ~50% dan foto selalu 0 barang (verifier 19 Nov).
  * Dengan skema di inCloudParams, SDK menegakkan JSON sesuai skema saat
  * request jalan di cloud. Retry ekstraksi juga memakai model ini —
- * JANGAN pakai model analisis (gemini-3.8-flash) yang kuotanya cepat
- * habis (429). */
+ * JANGAN pakai model analisis (gemini-3.5-flash-lite) yang kuotanya
+ * dipakai bersama restock. */
 function getExtractionCloudModel() {
   const ai = getAIClient();
   if (!ai) return null;
