@@ -472,6 +472,12 @@ button {
   font-weight: 700;
 }
 
+/* Label tanggal kecil di bawah nama barang (daftar transaksi). */
+.tx-date {
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
 /* ---------- Status / toast ---------- */
 .status {
   border-radius: 10px;

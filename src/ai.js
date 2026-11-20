@@ -61,6 +61,56 @@ const EXTRACTION_FALLBACK = 'gemini-3.5-flash-lite';
 /** Model cloud untuk analisis berat (override via inCloudParams). */
 const ANALYSIS_FALLBACK = 'gemini-3.5-flash-lite';
 
+/** Jeda sebelum satu-satunya ulangan saat kena rate-limit (ms). */
+const RATE_LIMIT_RETRY_DELAY_MS = 2000;
+
+/**
+ * Deteksi error kuota/rate-limit (HTTP 429) dari berbagai bentuk error
+ * SDK Firebase AI (code/status/pesan bisa berbeda-beda).
+ */
+export function isRateLimitError(err) {
+  const hay = `${err?.code || ''} ${err?.status || ''} ${err?.message || ''}`;
+  return /429|quota|rate[- ]?limit|resource[- ]?exhausted|too many requests/i.test(hay);
+}
+
+/**
+ * Pesan ramah (Bahasa Indonesia) untuk error AI — JANGAN tampilkan teks
+ * mentah SDK (kode/URL kuota) ke pemilik warung.
+ */
+export function friendlyAiError(err) {
+  if (isRateLimitError(err)) {
+    return 'AI lagi sibuk, coba lagi sebentar lagi.';
+  }
+  if (
+    /network|fetch|failed to fetch|timeout|unavailable|offline|tidak ada internet/i.test(
+      `${err?.code || ''} ${err?.message || ''}`,
+    )
+  ) {
+    return 'Koneksi internet bermasalah. Periksa internet, lalu coba lagi.';
+  }
+  return 'AI tidak merespons. Coba lagi sebentar lagi — atau isi barang secara manual.';
+}
+
+/**
+ * Jalankan satu panggilan AI; bila kena rate-limit (429), tunggu
+ * sebentar lalu coba SEKALI lagi. Bila tetap gagal, error dilempar ke
+ * pemanggil apa adanya (pemanggil yang mengubahnya jadi pesan ramah).
+ * Jangan spam retry: kuota harian tidak akan kembali hanya karena
+ * diulang-ulang.
+ */
+export async function withRateLimitRetry(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isRateLimitError(err)) throw err;
+    console.info(
+      '[Warung Pintar] Kena rate-limit (429), coba sekali lagi setelah jeda singkat.',
+    );
+    await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_RETRY_DELAY_MS));
+    return fn();
+  }
+}
+
 let modelDevice = null;
 let modelCloud = null;
 let deviceInitTried = false;
@@ -303,11 +353,14 @@ export async function extractItems({ imageFile = null, text = '' } = {}) {
   }
 
   // 1. Jalur utama: cloud + structured output (skema ditegakkan SDK).
+  // Kena 429 -> ulangi sekali setelah jeda singkat (withRateLimitRetry).
   let result = null;
+  let lastError = null;
   if (cloudModel) {
     try {
-      result = await cloudModel.generateContent(parts);
+      result = await withRateLimitRetry(() => cloudModel.generateContent(parts));
     } catch (err) {
+      lastError = err;
       console.info('[Warung Pintar] Ekstraksi cloud+skema gagal, coba salvage:', err?.message);
     }
   }
@@ -335,9 +388,10 @@ export async function extractItems({ imageFile = null, text = '' } = {}) {
   }
 
   if (!result) {
-    throw new Error(
-      'AI tidak merespons (jaringan atau kuota). Coba lagi sebentar lagi — atau isi barang secara manual.',
-    );
+    // Semua jalur gagal: lempar pesan ramah (429 -> "AI lagi sibuk…"),
+    // bukan teks mentah SDK. Salvage sudah jadi percobaan kedua, jadi
+    // di sini TIDAK ada retry lagi.
+    throw new Error(friendlyAiError(lastError));
   }
   const source = result.response.inferenceSource || 'IN_CLOUD';
   console.info('[Warung Pintar] Ekstraksi selesai, inferenceSource:', source);
@@ -452,7 +506,13 @@ Maksimal 6 baris. Tulis seperti catatan singkat ke pemilik warung: langsung sebu
 barangnya, tanpa pembuka seperti "Berikut adalah" atau "Kesimpulan", tanpa
 rangkuman penutup, tanpa kata-kata bombastis.`;
   const startedAt = Date.now();
-  const result = await model.generateContent(prompt);
+  let result;
+  try {
+    // Kena 429 -> ulangi sekali setelah jeda singkat.
+    result = await withRateLimitRetry(() => model.generateContent(prompt));
+  } catch (err) {
+    throw new Error(friendlyAiError(err));
+  }
   const source = result.response.inferenceSource || 'IN_CLOUD';
   console.info('[Warung Pintar] Analisis restock selesai, inferenceSource:', source);
   return {

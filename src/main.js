@@ -21,6 +21,8 @@ import {
   restockSuggestions,
   isOfflineMode,
   isDegraded,
+  warmUpServerTime,
+  formatTanggal,
   LOW_STOCK_DEFAULT,
 } from './store.js';
 import {
@@ -64,6 +66,7 @@ const ICONS = {
 
 const state = {
   tab: (location.hash || '#stok').replace('#', '') || 'stok',
+  loading: false, // true selama akun + data pertama disiapkan (lihat init)
   items: [],
   txs: [],
   extraction: null, // { items, source, durationMs }
@@ -136,6 +139,12 @@ function render() {
   const tab = TABS.find((t) => t.id === state.tab) ? state.tab : 'stok';
   state.tab = tab;
   const views = { stok: viewStok, catat: viewCatat, jualan: viewJualan, ringkasan: viewRingkasan };
+  // Selama akun + data pertama disiapkan, tampilkan layar muat — bukan
+  // daftar kosong (refreshData menunggu auth anonim siap, yang di
+  // internet lambat bisa beberapa detik).
+  const mainHtml = state.loading
+    ? `<div class="card" aria-label="Memuat"><p role="status"><span class="spinner" aria-hidden="true"></span> Menyiapkan akun &amp; data…</p><p class="helper">Pertama kali dibuka, aplikasi menyiapkan akun anonim supaya datamu tersimpan di server.</p></div>`
+    : views[tab]();
   appEl.innerHTML = `
     <div class="app">
       <header class="header">
@@ -150,7 +159,7 @@ function render() {
       </header>
       <main id="main">
         <div aria-live="polite">${statusHtml()}</div>
-        ${views[tab]()}
+        ${mainHtml}
       </main>
       <nav class="bottom-nav" aria-label="Navigasi utama">
         <div class="bottom-nav-inner">
@@ -416,7 +425,7 @@ function viewRingkasan() {
           : `<ul class="tx-list">${sum.transaksi
               .map(
                 (t) => `
-              <li><span>${t.jenis === 'jual' ? 'Jual' : 'Beli'} — ${esc(t.nama)} × ${t.jumlah}</span>
+              <li><span>${t.jenis === 'jual' ? 'Jual' : 'Beli'} — ${esc(t.nama)} × ${t.jumlah}<br /><span class="tx-date">${esc(formatTanggal(t.tanggal))}</span></span>
               <span class="tx-amount">${t.jenis === 'jual' ? '+' : '−'}${rupiah(t.total)}</span></li>`,
               )
               .join('')}</ul>`
@@ -523,7 +532,9 @@ appEl.addEventListener('click', async (e) => {
       state.analysis = out;
       setStatus('success', `Analisis selesai — ${labelForSource(out.source)}.`);
     } catch (err) {
-      setStatus('error', `Analisis AI gagal: ${err.message} Coba lagi, atau pakai saran restock di atas.`);
+      // err.message sudah ramah (ai.js: 429 -> "AI lagi sibuk…"), jadi
+      // jangan tambah "Coba lagi" kedua kalinya.
+      setStatus('error', `Analisis AI gagal: ${err.message} Kalau tetap gagal, pakai saran restock di atas.`);
     } finally {
       state.aiBusy = false;
       render();
@@ -637,7 +648,8 @@ appEl.addEventListener('submit', async (e) => {
           : `AI tidak menemukan barang — ${labelForSource(out.source)}. Coba foto yang lebih jelas.`,
       );
     } catch (err) {
-      setStatus('error', `Proses AI gagal: ${err.message} Coba lagi — kalau tetap gagal, isi barang manual di tab Stok.`);
+      // err.message sudah ramah (ai.js: 429 -> "AI lagi sibuk…").
+      setStatus('error', `Proses AI gagal: ${err.message} Kalau tetap gagal, isi barang manual di tab Stok.`);
     } finally {
       state.aiBusy = false;
       render();
@@ -768,8 +780,16 @@ window.addEventListener('hashchange', () => {
   if (initErr) {
     setStatus('error', 'Tidak tersambung ke layanan — periksa internet; data tetap tersimpan di HP ini.');
   }
+  // Tampilkan layar muat dulu: refreshData() menunggu auth anonim siap
+  // (bisa beberapa detik di internet lambat) — tanpa ini aplikasi
+  // tampil kosong / daftar stok kosong padahal data sedang dimuat.
+  state.loading = true;
+  render();
   // Nama model dari Remote Config (background, tidak memblokir).
   initRemoteConfig();
+  // Hitung offset jam server di background (tidak memblokir) supaya
+  // tanggal transaksi pertama sudah memakai jam server.
+  warmUpServerTime();
   // Cek + pre-download Gemini Nano di background (skill advanced §1);
   // gagal/tidak didukung -> tetap jalan via cloud.
   checkDeviceAvailability((p) => {
@@ -782,6 +802,7 @@ window.addEventListener('hashchange', () => {
     render();
   });
   await refreshData();
+  state.loading = false;
   render();
   // Isi total jualan awal bila tab Jualan dirender pertama kali.
   const total = document.getElementById('jual-total');

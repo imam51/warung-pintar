@@ -31,7 +31,15 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { getDb, getCurrentUid, waitForAuthUid } from './firebase.js';
+import {
+  getDb,
+  getCurrentUid,
+  getAuthClient,
+  getAppCheckToken,
+  ensureAuthUid,
+  isAuthUnavailable,
+} from './firebase.js';
+import { firebaseConfig } from './firebase-config.js';
 
 const LS_ITEMS = 'warung-pintar:items';
 const LS_TX = 'warung-pintar:transactions';
@@ -62,10 +70,28 @@ function withTimeout(promise, ms = FIRESTORE_TIMEOUT_MS) {
 /** UID pemilik (Auth anonim), ditunggu sebentar; null bila auth tidak tersedia. */
 async function ownerUid() {
   if (cachedUid) return cachedUid;
-  const uid = getCurrentUid() || (await waitForAuthUid());
-  if (uid) cachedUid = uid;
-  return uid;
+  const live = getCurrentUid();
+  if (live) {
+    cachedUid = live;
+    return live;
+  }
+  // Auth belum siap / sempat gagal: jangan spam percobaan tiap operasi —
+  // jeda 60 detik sebelum mencoba lagi. ensureAuthUid sendiri sudah
+  // menunggu sign-in selesai (bukan timer buta), jadi null di sini
+  // artinya auth benar-benar belum bisa dipakai saat ini.
+  if (Date.now() < authCooldownUntil) return null;
+  const uid = await ensureAuthUid();
+  if (uid) {
+    cachedUid = uid;
+    return uid;
+  }
+  authCooldownUntil = Date.now() + AUTH_RETRY_COOLDOWN_MS;
+  return null;
 }
+
+// Batas jeda antar percobaan auth ulang (lihat ownerUid).
+const AUTH_RETRY_COOLDOWN_MS = 60000;
+let authCooldownUntil = 0;
 
 function newId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -113,12 +139,172 @@ export function isDegraded() {
   return degraded;
 }
 
-function todayKey(d = new Date()) {
-  // Format lokal YYYY-MM-DD (zona waktu perangkat).
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
+function todayKey(d = null) {
+  // Format lokal YYYY-MM-DD (zona waktu perangkat). Tanpa argumen,
+  // tanggal diambil dari jam SERVER bila offset-nya sudah diketahui
+  // (lihat serverOffsetMs di bawah), supaya ringkasan harian memakai
+  // hari yang sama dengan tanggal transaksi yang tersimpan.
+  const date = d || new Date(Date.now() + (serverOffsetMs ?? 0));
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+/* --------------------- Waktu server (bukan jam perangkat) --------------------- */
+
+// CATATAN PENTING — kenapa tanggal TIDAK ditulis dengan
+// FieldValue.serverTimestamp():
+// firestore.rules (sudah ter-deploy, dan TIDAK BOLEH diubah dalam tugas
+// ini) mewajibkan `tanggal` berupa string YYYY-MM-DD dan `createdAt`
+// berupa int epoch — nilai serverTimestamp() akan DITOLAK rules dan semua
+// tulis transaksi gagal (aplikasi lalu jatuh ke mode lokal). Sebagai
+// gantinya, jam server diambil sekali per sesi lewat `readTime` dari
+// Firestore REST API (runQuery, read-only, memakai token user sendiri),
+// lalu selisihnya dengan jam perangkat disimpan sebagai offset dan
+// dipakai untuk semua tanggal transaksi. Gagal/offline -> fallback ke jam
+// perangkat (perilaku lama), dicatat di console — tidak pernah lebih
+// buruk dari sebelumnya.
+let serverOffsetMs = null; // selisih jam server - jam perangkat (ms)
+let serverTimePromise = null;
+let serverTimeOk = false; // true bila offset berasal dari jam server asli
+let serverTimeCheckedAt = 0;
+const SERVER_TIME_RETRY_MS = 60000;
+const SERVER_TIME_TIMEOUT_MS = 5000;
+
+/** Jam server (ms epoch) lewat readTime REST runQuery; null bila gagal. */
+async function fetchServerTime(uid) {
+  const auth = getAuthClient();
+  const user = auth ? auth.currentUser : null;
+  if (!user) return null;
+  try {
+    const token = await user.getIdToken();
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    // Bila Firestore menegakkan App Check, sertakan tokennya — tanpa
+    // ini lookup ditolak dan tanggal jatuh ke jam perangkat.
+    const appCheckToken = await getAppCheckToken();
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SERVER_TIME_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents:runQuery`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'transactions' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 1,
+            },
+          }),
+          signal: controller.signal,
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) return null;
+    const text = await res.text();
+    // Respons runQuery: array JSON (pretty-printed) berisi objek-objek
+    // RunQueryResponse; tiap objek membawa readTime. Bentuk lain (satu
+    // JSON per baris) tetap ditangani sebagai fallback.
+    const candidates = [];
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) candidates.push(...parsed);
+      else if (parsed && typeof parsed === 'object') candidates.push(parsed);
+    } catch {
+      for (const line of text.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          candidates.push(JSON.parse(trimmed));
+        } catch {
+          // Baris bukan JSON utuh — lanjut ke baris berikutnya.
+        }
+      }
+    }
+    for (const obj of candidates) {
+      if (obj && obj.readTime) {
+        const serverMs = Date.parse(obj.readTime);
+        if (Number.isFinite(serverMs)) return serverMs;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Selisih jam server vs perangkat (ms); dihitung sekali per sesi. */
+async function serverOffset(uid) {
+  if (serverOffsetMs !== null) {
+    // Bila lookup sebelumnya GAGAL (fallback 0) dan sudah lewat jeda,
+    // izinkan hitung ulang — internet mungkin sudah pulih.
+    if (!serverTimeOk && Date.now() - serverTimeCheckedAt > SERVER_TIME_RETRY_MS) {
+      serverTimePromise = null;
+      serverOffsetMs = null;
+    } else {
+      return serverOffsetMs;
+    }
+  }
+  if (!serverTimePromise) {
+    serverTimePromise = (async () => {
+      const serverMs = await fetchServerTime(uid);
+      serverTimeCheckedAt = Date.now();
+      if (serverMs === null) {
+        serverTimeOk = false;
+        return 0;
+      }
+      serverTimeOk = true;
+      return serverMs - Date.now();
+    })();
+  }
+  serverOffsetMs = await serverTimePromise;
+  return serverOffsetMs ?? 0;
+}
+
+/**
+ * Hitung offset jam server di background (fire-and-forget, dipanggil
+ * saat aplikasi mulai) supaya biasanya sudah siap sebelum transaksi
+ * pertama dicatat. Tidak pernah memblokir UI.
+ */
+export function warmUpServerTime() {
+  ownerUid()
+    .then((uid) => {
+      if (uid) return serverOffset(uid);
+      return 0;
+    })
+    .catch(() => {
+      // Abaikan — addTransaction akan fallback ke jam perangkat.
+    });
+}
+
+/** Offset jam server yang sudah diketahui (ms), atau null bila belum. */
+export function getServerTimeOffsetMs() {
+  return serverOffsetMs;
+}
+
+/** Label ramah untuk tanggal transaksi di UI. */
+export function formatTanggal(tanggal) {
+  if (!tanggal || typeof tanggal !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(tanggal)) {
+    // Dokumen lama / tanggal belum tersinkron: jangan tampilkan mentah.
+    return 'Waktu belum tersinkron';
+  }
+  if (tanggal === todayKey()) return 'Hari ini';
+  return tanggal;
 }
 
 /* ------------------------------ ITEMS ------------------------------ */
@@ -130,7 +316,9 @@ export async function listItems() {
     if (!uid) {
       console.warn('[Warung Pintar] Belum masuk (anonim), pakai data lokal.');
       degraded = true;
-      useLocal = true;
+      // Sama seperti listTransactions: jangan kunci mode lokal hanya
+      // karena auth belum siap — kecuali auth ditolak definitif.
+      if (isAuthUnavailable()) useLocal = true;
     } else {
       try {
         const snap = await withTimeout(
@@ -229,8 +417,11 @@ export async function listTransactions() {
   if (db && !useLocal) {
     const uid = await ownerUid();
     if (!uid) {
+      // Auth belum siap (bukan ditolak definitif): pakai data lokal
+      // untuk panggilan ini saja, JANGAN kunci useLocal — percobaan
+      // berikutnya (setelah cooldown 60 dtk) bisa kembali ke Firestore.
       degraded = true;
-      useLocal = true;
+      if (isAuthUnavailable()) useLocal = true;
     } else {
       try {
         const snap = await withTimeout(
@@ -238,7 +429,7 @@ export async function listTransactions() {
         );
         // Sort di klien (terbaru dulu) supaya tidak butuh composite index.
         return snap.docs
-          .map((d) => ({ id: d.id, ...d.data() }))
+          .map((d) => normalizeTx({ id: d.id, ...d.data() }))
           .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       } catch (err) {
         console.warn('[Warung Pintar] Firestore gagal dibaca, pakai data lokal:', err);
@@ -247,12 +438,51 @@ export async function listTransactions() {
       }
     }
   }
-  return loadLocal(LS_TX, []).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return loadLocal(LS_TX, [])
+    .map(normalizeTx)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+/**
+ * Normalisasi transaksi saat dibaca: dokumen lama (atau yang tanggalnya
+ * belum tersinkron) tidak boleh membuat UI tampil aneh — tanggal yang
+ * hilang/invalid dianggap hari ini, createdAt yang hilang jadi 0.
+ * Normalisasi hanya di memori baca; dokumen Firestore TIDAK ditulis
+ * ulang (transaksi immutable menurut firestore.rules).
+ */
+function normalizeTx(tx) {
+  const tanggal =
+    typeof tx.tanggal === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tx.tanggal)
+      ? tx.tanggal
+      : todayKey();
+  return {
+    ...tx,
+    tanggal,
+    createdAt: Number(tx.createdAt) || 0,
+  };
 }
 
 export async function addTransaction(tx) {
   const db = getDb();
   const uid = db && !useLocal ? await ownerUid() : null;
+  // Tanggal transaksi dari JAM SERVER, bukan jam perangkat (yang bisa
+  // miring): offset dihitung sekali per sesi lewat readTime REST
+  // (lihat serverOffset). Bila belum sempat dihitung (transaksi
+  // pertama), tunggu sebentar (maks. 5 dtk); gagal -> pakai jam
+  // perangkat seperti sebelumnya. `tanggal` tetap string YYYY-MM-DD
+  // dan `createdAt` tetap int epoch — sesuai firestore.rules.
+  let offset = 0;
+  if (db && !useLocal && uid) {
+    try {
+      offset = await Promise.race([
+        serverOffset(uid),
+        new Promise((resolve) => setTimeout(() => resolve(0), 5000)),
+      ]);
+    } catch {
+      offset = 0;
+    }
+  }
+  const now = Date.now() + offset;
   const data = {
     jenis: tx.jenis, // 'jual' | 'beli'
     itemId: tx.itemId || null,
@@ -261,8 +491,8 @@ export async function addTransaction(tx) {
     hargaSatuan: Number(tx.hargaSatuan) || 0,
     hargaBeli: Number(tx.hargaBeli) || 0,
     total: Number(tx.total) || 0,
-    tanggal: tx.tanggal || todayKey(),
-    createdAt: Date.now(),
+    tanggal: tx.tanggal || todayKey(new Date(now)),
+    createdAt: now,
   };
   if (db && !useLocal && uid) {
     try {
